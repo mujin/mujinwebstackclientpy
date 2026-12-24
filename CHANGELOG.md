@@ -6,6 +6,14 @@
   objects were already read to their end by the first attempt, so `UploadFile` and `UploadFiles`
   could upload empty files. Files are now rewound before the retry, and a body that can only be read
   once, such as a generator, is not retried: the 401 is returned and the next request uses basic auth.
+- A token rejected for several threads at once no longer fails some of their calls. `Request` retried
+  only while a token was still cached, so a thread whose 401 arrived after another thread cleared it
+  got the 401 back. Both `Request` and `CallGraphAPI` now decide from the credentials the rejected
+  request sent, including the `jwttoken` cookie, and retry once.
+- Dropping a rejected token is now done under a lock, so two threads can no longer raise `KeyError`
+  by removing the same cookie, and the token is read once when building the `Authorization` header, so
+  a concurrent clear can no longer send `Bearer None`.
+
 ## 1.3.3 (2026-12-09)
 
 - Build with the setuptools helpers from `mujinbuildcommon` instead of importing them through

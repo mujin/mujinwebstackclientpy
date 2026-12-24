@@ -107,14 +107,17 @@ class JSONWebTokenAuth(requests_auth.AuthBase):
         return True
 
     def GetAuthorizationHeader(self) -> str:
-        if self._jsonWebToken is None:
+        # read once, another thread may clear the token at any time
+        jsonWebToken = self._jsonWebToken
+        if jsonWebToken is None:
             return 'Basic %s' % self._encodedUsernamePassword
         else:
-            return 'Bearer %s' % self._jsonWebToken
+            return 'Bearer %s' % jsonWebToken
 
     def __call__(self, request):
-        if self._jsonWebToken is not None:
-            request.headers['Authorization'] = 'Bearer %s' % self._jsonWebToken
+        jsonWebToken = self._jsonWebToken
+        if jsonWebToken is not None:
+            request.headers['Authorization'] = 'Bearer %s' % jsonWebToken
         else:
             requests_auth.HTTPBasicAuth(self._username, self._password)(request)
             request.register_hook('response', self._SetJSONWebToken)
@@ -233,6 +236,22 @@ def _PrepareBodyRewind(data: Any, files: Any) -> Optional[Callable[[], None]]:
     return _RewindBody
 
 
+def _GetSentJSONWebToken(request: requests.PreparedRequest) -> Optional[str]:
+    """Returns the JSON web token a sent request carried, or None if it authenticated with basic auth only.
+
+    Ask the request rather than the client, whose cached token other threads may have replaced since.
+    """
+    authorization = request.headers.get('Authorization', '')
+    if authorization.startswith('Bearer '):
+        return authorization.removeprefix('Bearer ')
+    # webstack reads the jwttoken cookie ahead of basic auth
+    for cookie in request.headers.get('Cookie', '').split(';'):
+        cookieName, _separator, cookieValue = cookie.strip().partition('=')
+        if cookieName == 'jwttoken':
+            return cookieValue
+    return None
+
+
 class ControllerWebClientRaw(object):
     _baseurl = None  # Base URL of the controller
     _username = None  # Username to login with
@@ -243,6 +262,7 @@ class ControllerWebClientRaw(object):
     _webSocket: websockets.asyncio.client.ClientConnection = None  # WebSocket used to connect to WebStack for subscriptions
     _subscriptions: dict[str, Subscription]  # Dictionary that stores the subscriptionId(key) and the corresponding subscription(value)
     _subscriptionLock: threading.Lock  # Lock protecting _webSocket and _subscriptions
+    _jsonWebTokenLock: threading.Lock  # Lock held while dropping a rejected JSON web token and its cookie
     _backgroundThread: BackgroundThread = None  # The background thread to handle async operations
     _webSocketJSONWebToken: Optional[str] = None  # The JSON web token the current websocket authenticated with, None if it used basic auth
 
@@ -273,6 +293,7 @@ class ControllerWebClientRaw(object):
 
         self._subscriptions = {}
         self._subscriptionLock = threading.Lock()
+        self._jsonWebTokenLock = threading.Lock()
 
         self._jsonEncoder = msgspec.json.Encoder(enc_hook=self._JSONEncodeHook)
         self._jsonDecoder = msgspec.json.Decoder()
@@ -472,9 +493,11 @@ class ControllerWebClientRaw(object):
 
         # if the response is 401 and JSON web token was used, it is possible that the token has expired
         if response.status_code == 401 and isinstance(self._session.auth, JSONWebTokenAuth):
-            if self._session.auth._jsonWebToken is not None:
+            # another thread may have cleared or renewed the token already, so go by what this request sent
+            sentJSONWebToken = _GetSentJSONWebToken(response.request)
+            if sentJSONWebToken is not None:
                 log.debug('request %s %s received unauthorized error, clearing cached json web token', method, url)
-                self._ClearRejectedJSONWebToken(self._session.auth.GetJSONWebToken())
+                self._ClearRejectedJSONWebToken(sentJSONWebToken)
                 # retry to fetch a new token via basic auth, unless the body is gone
                 if rewindBody is not None:
                     rewindBody()
@@ -602,9 +625,6 @@ class ControllerWebClientRaw(object):
         headers['Content-Type'] = 'application/json'
         headers['Accept'] = 'application/json'
 
-        usedJSONWebToken: Optional[str] = None
-        if isinstance(self._session.auth, JSONWebTokenAuth):
-            usedJSONWebToken = self._session.auth.GetJSONWebToken()
         try:
             return self._CallGraphAPIOnce(query, variables, headers, timeout)
         except ControllerGraphClientException as e:
@@ -612,9 +632,12 @@ class ControllerWebClientRaw(object):
             # so Request() cannot renew it. A token is rejected once the controller behind the URL changes,
             # such as when a cluster failover moves the address to another controller.
             # Without renewing it, every later call would fail even though the credentials are still valid.
-            if usedJSONWebToken is None or e.errorCode != 'unauthorized':
+            if e.errorCode != 'unauthorized' or e.response is None or not isinstance(self._session.auth, JSONWebTokenAuth):
                 raise
-            if self._ClearRejectedJSONWebToken(usedJSONWebToken):
+            sentJSONWebToken = _GetSentJSONWebToken(e.response.request)
+            if sentJSONWebToken is None:
+                raise
+            if self._ClearRejectedJSONWebToken(sentJSONWebToken):
                 log.warning('graph query to %s was rejected as unauthorized, cleared cached json web token and retrying with basic auth', self._baseurl)
             # Retry once, with either basic auth or a token a concurrent request renewed in the meantime.
             # The rejected request was never executed, since authorization is checked before any resolver runs.
@@ -696,13 +719,15 @@ class ControllerWebClientRaw(object):
         Returns:
             True if the cached token was dropped, False if it had already been replaced.
         """
-        cleared = self._session.auth.ClearJSONWebToken(rejectedJSONWebToken)
-        # The session also keeps the token from the Set-Cookie header, and webstack reads that cookie whenever no bearer token is sent.
-        # Webstack rejects a request carrying an invalid token without trying basic auth,
-        # so the retry would fail the same way unless the cookie is dropped too.
-        rejectedCookies = [cookie for cookie in self._session.cookies if cookie.name == 'jwttoken' and cookie.value == rejectedJSONWebToken]
-        for cookie in rejectedCookies:
-            self._session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+        # one thread at a time, removing a cookie that another thread just removed raises KeyError
+        with self._jsonWebTokenLock:
+            cleared = self._session.auth.ClearJSONWebToken(rejectedJSONWebToken)
+            # The session also keeps the token from the Set-Cookie header, and webstack reads that cookie whenever no bearer token is sent.
+            # Webstack rejects a request carrying an invalid token without trying basic auth,
+            # so the retry would fail the same way unless the cookie is dropped too.
+            rejectedCookies = [cookie for cookie in self._session.cookies if cookie.name == 'jwttoken' and cookie.value == rejectedJSONWebToken]
+            for cookie in rejectedCookies:
+                self._session.cookies.clear(cookie.domain, cookie.path, cookie.name)
         return cleared
 
     def _ClearJSONWebTokenIfWebSocketUnauthorized(self, error: Exception) -> None:
