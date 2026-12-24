@@ -23,6 +23,7 @@ import traceback
 import ujson
 import uuid
 import copy
+import collections.abc
 import websockets
 from requests import auth as requests_auth
 from requests import adapters as requests_adapters
@@ -197,6 +198,39 @@ def _ClearExceptionChainFrames(exception: BaseException) -> None:
         for linkedException in (currentException.__cause__, currentException.__context__):
             if linkedException is not None:
                 pendingExceptions.append(linkedException)
+
+
+def _PrepareBodyRewind(data: Any, files: Any) -> Optional[Callable[[], None]]:
+    """Records where a request body starts, so that the request can be sent a second time.
+
+    :param data: the data argument of the request
+    :param files: the files argument of the request
+    :return: a function to call before sending again, or None if the body can only be read once.
+    """
+    bodies = [data]
+    if files is not None:
+        if not isinstance(files, (collections.abc.Mapping, list, tuple)):
+            return None
+        entries = files.items() if isinstance(files, collections.abc.Mapping) else files
+        bodies.extend(value[1] if isinstance(value, (list, tuple)) else value for _fieldName, value in entries)
+
+    filePositions: List[Tuple[Any, int]] = []
+    for body in bodies:
+        if hasattr(body, 'read'):
+            try:
+                position = body.tell()
+                body.seek(position)
+            except (AttributeError, OSError):
+                return None
+            filePositions.append((body, position))
+        elif hasattr(body, '__iter__') and not isinstance(body, (str, bytes, bytearray, memoryview, list, tuple, collections.abc.Mapping)):
+            return None
+
+    def _RewindBody() -> None:
+        for fileObject, position in filePositions:
+            fileObject.seek(position)
+
+    return _RewindBody
 
 
 class ControllerWebClientRaw(object):
@@ -432,15 +466,19 @@ class ControllerWebClientRaw(object):
                 log.warning('client has been called across multiple threads, was "%s", now "%s"', self._threadName, currentName)
                 self._threadName = currentName
 
+        # sending the request reads any file in the body to its end, so record where each one starts
+        rewindBody = _PrepareBodyRewind(kwargs.get('data'), kwargs.get('files'))
         response = self._session.request(method=method, url=url, timeout=timeout, headers=headers, **kwargs)
 
         # if the response is 401 and JSON web token was used, it is possible that the token has expired
         if response.status_code == 401 and isinstance(self._session.auth, JSONWebTokenAuth):
             if self._session.auth._jsonWebToken is not None:
-                log.debug('request %s %s received unauthorized error, clearing cached json web token and retrying', method, url)
-                # clear the token and retry the request to fetch a new token via basic auth
+                log.debug('request %s %s received unauthorized error, clearing cached json web token', method, url)
                 self._ClearRejectedJSONWebToken(self._session.auth.GetJSONWebToken())
-                response = self._session.request(method=method, url=url, timeout=timeout, headers=headers, **kwargs)
+                # retry to fetch a new token via basic auth, unless the body is gone
+                if rewindBody is not None:
+                    rewindBody()
+                    response = self._session.request(method=method, url=url, timeout=timeout, headers=headers, **kwargs)
 
         # in verbose logging, log the caller
         if log.isEnabledFor(5):  # logging.VERBOSE might not be available in the system

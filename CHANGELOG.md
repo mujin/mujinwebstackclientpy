@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.4 (2026-12-24)
+
+- A request retried after its JSON web token was rejected now sends the whole body again. File
+  objects were already read to their end by the first attempt, so `UploadFile` and `UploadFiles`
+  could upload empty files. Files are now rewound before the retry, and a body that can only be read
+  once, such as a generator, is not retried: the 401 is returned and the next request uses basic auth.
 ## 1.3.3 (2026-12-09)
 
 - Build with the setuptools helpers from `mujinbuildcommon` instead of importing them through

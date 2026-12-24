@@ -721,3 +721,49 @@ def test_WebSocketUnauthorizedCloseClearsJSONWebToken(closeCode, webSocketJSONWe
     close = websockets.frames.Close(closeCode, 'unauthorized')
     webclient._ClearJSONWebTokenIfWebSocketUnauthorized(websockets.exceptions.ConnectionClosedError(close, close, True))
     assert webclient._session.auth.GetJSONWebToken() == expectedJSONWebToken
+
+
+def _RegisterMockUploadAPIRejectingJSONWebToken(mocker):
+    sentBodies = []
+
+    def _GetResponse(request, context):
+        body = request.body
+        sentBodies.append(body if isinstance(body, bytes) else b''.join(body))
+        context.status_code = 401 if request.headers['Authorization'] == 'Bearer rejected' else 200
+        return {}
+
+    mocker.post('http://controller/fileupload', json=_GetResponse)
+    return sentBodies
+
+
+@pytest.mark.parametrize(
+    'uploadFile',
+    [
+        lambda webclient, fileObject: webclient.Request('POST', '/fileupload', files={'file': fileObject}),
+        lambda webclient, fileObject: webclient.Request('POST', '/fileupload', files=[('files', ('name', fileObject))]),
+        lambda webclient, fileObject: webclient.Request('POST', '/fileupload', data=fileObject),
+    ],
+)
+def test_RequestResendsWholeFileAfterRenewingJSONWebToken(uploadFile):
+    webclient = controllerwebclientraw.ControllerWebClientRaw('http://controller', 'mujin', 'mujin')
+    webclient._session.auth._jsonWebToken = 'rejected'
+    fileObject = io.BytesIO(b'header:file content')
+    fileObject.seek(len(b'header:'))
+    with requests_mock.Mocker() as mocker:
+        sentBodies = _RegisterMockUploadAPIRejectingJSONWebToken(mocker)
+        assert uploadFile(webclient, fileObject).status_code == 200
+    assert len(sentBodies) == 2
+    for body in sentBodies:
+        assert b'file content' in body
+        assert b'header:' not in body
+
+
+def test_RequestDoesNotResendBodyThatCanOnlyBeReadOnce():
+    webclient = controllerwebclientraw.ControllerWebClientRaw('http://controller', 'mujin', 'mujin')
+    webclient._session.auth._jsonWebToken = 'rejected'
+    with requests_mock.Mocker() as mocker:
+        sentBodies = _RegisterMockUploadAPIRejectingJSONWebToken(mocker)
+        assert webclient.Request('POST', '/fileupload', data=iter([b'file content'])).status_code == 401
+        assert sentBodies == [b'file content']
+    # the rejected token is still dropped, so that the next request succeeds
+    assert webclient._session.auth.GetJSONWebToken() is None
