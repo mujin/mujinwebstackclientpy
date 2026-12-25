@@ -1,13 +1,19 @@
 # -*- coding: utf-8 -*-
 
+import base64
+import concurrent.futures
+import contextlib
+import http.server
 import io
 import msgspec
 import pytest
+import requests
 import requests_mock
 import random
 import requests.models
 import sys
 import copy
+import threading
 import graphql
 import urllib3.filepost
 
@@ -721,3 +727,239 @@ def test_WebSocketUnauthorizedCloseClearsJSONWebToken(closeCode, webSocketJSONWe
     close = websockets.frames.Close(closeCode, 'unauthorized')
     webclient._ClearJSONWebTokenIfWebSocketUnauthorized(websockets.exceptions.ConnectionClosedError(close, close, True))
     assert webclient._session.auth.GetJSONWebToken() == expectedJSONWebToken
+
+
+@contextlib.contextmanager
+def _ServeGraphAPIExpiringJSONWebToken(beforeResponse=None):
+    """Serves a controller on a real socket, since requests_mock sends one request at a time.
+
+    The token "rejected" is answered the way webstack does it, and basic auth with password "mujin" renews it.
+
+    beforeResponse (function): Called with the sent credentials before each response, so that a test can hold it back
+    """
+    sentCredentials = []
+    basicAuthorization = 'Basic %s' % base64.b64encode(b'mujin:mujin').decode('ascii')
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            authorization = self.headers.get('Authorization', '')
+            cookie = self.headers.get('Cookie', '')
+            if authorization.startswith('Bearer '):
+                isRejected = authorization != 'Bearer renewed'
+            else:
+                # webstack reads the cookie ahead of basic auth
+                isRejected = 'jwttoken=rejected' in cookie or authorization != basicAuthorization
+            sentCredentials.append((authorization, cookie))
+            if beforeResponse is not None:
+                beforeResponse(authorization, cookie)
+
+            isGraphAPI = self.path == '/api/v2/graphql'
+            content = {'data': {'isAccepted': True}}
+            if isRejected:
+                content = {'errors': [{'message': 'graphcommon: unauthorized', 'extensions': {'errorCode': 'unauthorized'}}], 'data': None}
+            body = msgspec.json.encode(content)
+            self.send_response(401 if isRejected and not isGraphAPI else 200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            if not isRejected and authorization == basicAuthorization:
+                self.send_header('Set-Cookie', 'jwttoken=renewed; Path=/')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+    serverThread = threading.Thread(target=server.serve_forever)
+    serverThread.start()
+    try:
+        yield 'http://127.0.0.1:%d' % server.server_port, sentCredentials
+    finally:
+        server.shutdown()
+        server.server_close()
+        serverThread.join()
+
+
+def _CreateWebClientWithRejectedJSONWebToken(url, password='mujin'):
+    webclient = controllerwebclientraw.ControllerWebClientRaw(url, 'mujin', password)
+    webclient._session.auth._jsonWebToken = 'rejected'
+    webclient._session.cookies.set('jwttoken', 'rejected', domain='127.0.0.1', path='/')
+    return webclient
+
+
+def test_RequestRenewsJSONWebTokenRejectedWhileAnotherThreadRenewsIt():
+    bothSentRejectedToken = threading.Barrier(2, timeout=5)
+    renewalStarted = threading.Event()
+    lateRequestFinished = threading.Event()
+
+    def _BeforeResponse(authorization, cookie):
+        if authorization == 'Bearer rejected':
+            # the second rejection arrives after the token was cleared and before it was renewed
+            if bothSentRejectedToken.wait() == 1:
+                renewalStarted.wait(5)
+        elif not renewalStarted.is_set():
+            renewalStarted.set()
+            lateRequestFinished.wait(5)
+
+    with _ServeGraphAPIExpiringJSONWebToken(_BeforeResponse) as (url, sentCredentials):
+        webclient = _CreateWebClientWithRejectedJSONWebToken(url)
+        with concurrent.futures.ThreadPoolExecutor(2) as executor:
+            futures = [executor.submit(webclient.Request, 'POST', '/loglevel/') for index in range(2)]
+            for future in futures:
+                future.add_done_callback(lambda finishedFuture: lateRequestFinished.set())
+            assert [future.result(timeout=10).status_code for future in futures] == [200, 200]
+
+
+def test_RequestRenewsJSONWebTokenSentOnlyAsCookie():
+    lateRequestPreparing = threading.Event()
+    renewalStarted = threading.Event()
+    lateRequestFinished = threading.Event()
+    lateThreads = []
+
+    class _PausingAuth(controllerwebclientraw.JSONWebTokenAuth):
+        def __call__(self, request):
+            # requests has already added the cookies by the time it applies the auth
+            if threading.current_thread() in lateThreads and not lateRequestPreparing.is_set():
+                lateRequestPreparing.set()
+                renewalStarted.wait(5)
+            return super().__call__(request)
+
+    def _BeforeResponse(authorization, cookie):
+        if authorization.startswith('Basic ') and 'jwttoken=' not in cookie and not renewalStarted.is_set():
+            renewalStarted.set()
+            lateRequestFinished.wait(5)
+
+    with _ServeGraphAPIExpiringJSONWebToken(_BeforeResponse) as (url, sentCredentials):
+        webclient = _CreateWebClientWithRejectedJSONWebToken(url)
+        webclient._session.auth = _PausingAuth('mujin', 'mujin')
+        webclient._session.auth._jsonWebToken = 'rejected'
+        with concurrent.futures.ThreadPoolExecutor(1) as lateExecutor, concurrent.futures.ThreadPoolExecutor(1) as executor:
+            lateThreads.append(lateExecutor.submit(threading.current_thread).result(timeout=10))
+            lateFuture = lateExecutor.submit(webclient.Request, 'POST', '/loglevel/')
+            lateFuture.add_done_callback(lambda finishedFuture: lateRequestFinished.set())
+            assert lateRequestPreparing.wait(5)
+            future = executor.submit(webclient.Request, 'POST', '/loglevel/')
+            assert lateFuture.result(timeout=10).status_code == 200
+            assert future.result(timeout=10).status_code == 200
+
+
+def test_CallGraphAPIDropsRejectedJSONWebTokenCookieOnceAcrossThreads():
+    bothSentRejectedToken = threading.Barrier(2, timeout=5)
+    bothDroppingCookie = threading.Barrier(2, timeout=1)
+
+    def _BeforeResponse(authorization, cookie):
+        if authorization == 'Bearer rejected':
+            bothSentRejectedToken.wait()
+
+    with _ServeGraphAPIExpiringJSONWebToken(_BeforeResponse) as (url, sentCredentials):
+        webclient = _CreateWebClientWithRejectedJSONWebToken(url)
+        clearCookie = webclient._session.cookies.clear
+
+        def _ClearCookieTogether(*args):
+            # lets both threads find the cookie before either removes it, unless only one may drop it at a time
+            with contextlib.suppress(threading.BrokenBarrierError):
+                bothDroppingCookie.wait()
+            clearCookie(*args)
+
+        webclient._session.cookies.clear = _ClearCookieTogether
+        with concurrent.futures.ThreadPoolExecutor(2) as executor:
+            futures = [executor.submit(webclient.CallGraphAPI, 'query { isAccepted }') for index in range(2)]
+            assert [future.result(timeout=10) for future in futures] == [{'isAccepted': True}] * 2
+
+
+@pytest.mark.parametrize('methodName', ['Request', 'CallGraphAPI'])
+def test_ManyThreadsRenewRejectedJSONWebToken(methodName):
+    threadCount = 8
+    allSentRejectedToken = threading.Barrier(threadCount, timeout=5)
+
+    def _BeforeResponse(authorization, cookie):
+        if authorization == 'Bearer rejected':
+            allSentRejectedToken.wait()
+
+    with _ServeGraphAPIExpiringJSONWebToken(_BeforeResponse) as (url, sentCredentials):
+        webclient = _CreateWebClientWithRejectedJSONWebToken(url)
+        arguments = ('POST', '/loglevel/') if methodName == 'Request' else ('query { isAccepted }',)
+        with concurrent.futures.ThreadPoolExecutor(threadCount) as executor:
+            futures = [executor.submit(getattr(webclient, methodName), *arguments) for index in range(threadCount)]
+            results = [future.result(timeout=10) for future in futures]
+        if methodName == 'Request':
+            assert [response.status_code for response in results] == [200] * threadCount
+        # every thread is rejected once and retries once
+        assert len(sentCredentials) == 2 * threadCount
+
+
+@pytest.mark.parametrize('methodName', ['Request', 'CallGraphAPI'])
+def test_WrongPasswordIsRetriedOnlyForRejectedJSONWebToken(methodName):
+    with _ServeGraphAPIExpiringJSONWebToken() as (url, sentCredentials):
+        webclient = _CreateWebClientWithRejectedJSONWebToken(url, password='wrong')
+        arguments = ('POST', '/loglevel/') if methodName == 'Request' else ('query { isAccepted }',)
+        for expectedRequestCount in (2, 3):
+            if methodName == 'Request':
+                assert webclient.Request(*arguments).status_code == 401
+            else:
+                with pytest.raises(controllerwebclientraw.ControllerGraphClientException):
+                    webclient.CallGraphAPI(*arguments)
+            assert len(sentCredentials) == expectedRequestCount
+
+
+def test_JSONWebTokenAuthReadsTokenOnce():
+    class _ClearedAfterFirstReadAuth(controllerwebclientraw.JSONWebTokenAuth):
+        """Stands in for another thread clearing the token right after it was read"""
+
+        cachedJSONWebToken = 'cached'
+
+        @property
+        def _jsonWebToken(self):
+            jsonWebToken, self.cachedJSONWebToken = self.cachedJSONWebToken, None
+            return jsonWebToken
+
+    request = requests.Request('GET', 'http://controller/', auth=_ClearedAfterFirstReadAuth('mujin', 'mujin')).prepare()
+    assert request.headers['Authorization'] == 'Bearer cached'
+    assert _ClearedAfterFirstReadAuth('mujin', 'mujin').GetAuthorizationHeader() == 'Bearer cached'
+
+
+def _RegisterMockUploadAPIRejectingJSONWebToken(mocker):
+    sentBodies = []
+
+    def _GetResponse(request, context):
+        body = request.body
+        sentBodies.append(body if isinstance(body, bytes) else b''.join(body))
+        context.status_code = 401 if request.headers['Authorization'] == 'Bearer rejected' else 200
+        return {}
+
+    mocker.post('http://controller/fileupload', json=_GetResponse)
+    return sentBodies
+
+
+@pytest.mark.parametrize(
+    'uploadFile',
+    [
+        lambda webclient, fileObject: webclient.Request('POST', '/fileupload', files={'file': fileObject}),
+        lambda webclient, fileObject: webclient.Request('POST', '/fileupload', files=[('files', ('name', fileObject))]),
+        lambda webclient, fileObject: webclient.Request('POST', '/fileupload', data=fileObject),
+    ],
+)
+def test_RequestResendsWholeFileAfterRenewingJSONWebToken(uploadFile):
+    webclient = controllerwebclientraw.ControllerWebClientRaw('http://controller', 'mujin', 'mujin')
+    webclient._session.auth._jsonWebToken = 'rejected'
+    fileObject = io.BytesIO(b'header:file content')
+    fileObject.seek(len(b'header:'))
+    with requests_mock.Mocker() as mocker:
+        sentBodies = _RegisterMockUploadAPIRejectingJSONWebToken(mocker)
+        assert uploadFile(webclient, fileObject).status_code == 200
+    assert len(sentBodies) == 2
+    for body in sentBodies:
+        assert b'file content' in body
+        assert b'header:' not in body
+
+
+def test_RequestDoesNotResendBodyThatCanOnlyBeReadOnce():
+    webclient = controllerwebclientraw.ControllerWebClientRaw('http://controller', 'mujin', 'mujin')
+    webclient._session.auth._jsonWebToken = 'rejected'
+    with requests_mock.Mocker() as mocker:
+        sentBodies = _RegisterMockUploadAPIRejectingJSONWebToken(mocker)
+        assert webclient.Request('POST', '/fileupload', data=iter([b'file content'])).status_code == 401
+        assert sentBodies == [b'file content']
+    # the rejected token is still dropped, so that the next request succeeds
+    assert webclient._session.auth.GetJSONWebToken() is None
